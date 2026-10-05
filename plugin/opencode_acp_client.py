@@ -317,6 +317,41 @@ def _render_transcript(messages: list[dict[str, Any]]) -> str:
     return "\n\n".join(transcript)
 
 
+# A lone short user message (correction, nudge, "still on it?") carries no
+# task context on its own. Below that size we resend a compact anchor so a
+# follow-up can never orphan the task when server-side memory is weak.
+_THIN_TAIL_CHARS = 500
+_ANCHOR_CHARS = 2000
+
+
+def _first_user_text(messages: list[dict[str, Any]], exclude_idx: int) -> str:
+    """First substantive user message — the task anchor. '' when absent."""
+    for i, message in enumerate(messages):
+        if i == exclude_idx:
+            continue
+        if not isinstance(message, dict):
+            continue
+        if str(message.get("role") or "").lower() != "user":
+            continue
+        text = _render_message_content(message.get("content"))
+        if len(text) >= 20:
+            return text[:_ANCHOR_CHARS].strip()
+    return ""
+
+
+def _last_assistant_text(messages: list[dict[str, Any]], before_idx: int) -> str:
+    """Most recent assistant turn before before_idx, compact. '' when absent."""
+    for message in reversed(messages[:before_idx]):
+        if not isinstance(message, dict):
+            continue
+        if str(message.get("role") or "").lower() != "assistant":
+            continue
+        text = _render_transcript([message]).strip()
+        if text:
+            return text[:_ANCHOR_CHARS].strip()
+    return ""
+
+
 def _format_incremental_prompt(
     messages: list[dict[str, Any]],
     model: str | None = None,
@@ -337,6 +372,10 @@ def _format_incremental_prompt(
       AFTER the latest user message): return the system sections plus a
       compact transcript of the tail so OpenCode sees what it called and
       what the tool returned.
+    - Lone short follow-up ("thin tail"): the tail alone carries no task
+      context, so a compact anchor (original request + latest progress) is
+      prepended. The session already holds history; the anchor is bounded
+      insurance against weak server-side memory.
     - No user message at all: return "" so the caller falls back to the
       full-conversation format.
     """
@@ -353,6 +392,20 @@ def _format_incremental_prompt(
         tail_text = _render_transcript(tail)
     if not tail_text:
         return ""
+    if len(tail) == 1 and len(tail_text) < _THIN_TAIL_CHARS:
+        # Thin tail: lone short follow-up. Resend a compact anchor (original
+        # request + latest progress) so the turn survives even if the
+        # server's session memory is weak — otherwise the model coasts with
+        # a placeholder ack, Hermes ends the turn, and the user must nudge.
+        anchor: list[str] = []
+        first_user = _first_user_text(messages, exclude_idx=last_user_idx)
+        if first_user:
+            anchor.append("Original request:\n" + first_user)
+        last_progress = _last_assistant_text(messages, before_idx=last_user_idx)
+        if last_progress:
+            anchor.append("Latest progress:\n" + last_progress)
+        if anchor:
+            tail_text = "\n\n".join(anchor) + "\n\nLatest message:\n" + tail_text
     sections = _build_system_sections(model, tools, tool_choice)
     sections.append("Latest conversation:\n\n" + tail_text)
     sections.append("Continue the conversation from the latest user request.")

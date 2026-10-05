@@ -2,6 +2,18 @@ import sys
 import os
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "plugin"))
+try:
+    import hermes_yaml  # noqa: F401
+except ImportError:
+    # The hermes-agent venv's editable install maps its packages (agent,
+    # tools, ...) but not the top-level hermes_yaml module that utils.py
+    # imports — so fall back to the local checkout (overridable via
+    # HERMES_AGENT_DIR) instead of failing at import time.
+    _agent_dir = os.environ.get(
+        "HERMES_AGENT_DIR", os.path.expanduser("~/.hermes/hermes-agent")
+    )
+    if os.path.isfile(os.path.join(_agent_dir, "hermes_yaml.py")):
+        sys.path.append(_agent_dir)
 from opencode_acp_client import (
     _format_incremental_prompt,
     _format_messages_as_prompt,
@@ -128,10 +140,43 @@ def test_parse_acp_usage_missing_or_zero():
     print("PASS: parse ACP usage missing/zero/non-dict → None fallback")
 
 
+def test_incremental_thin_tail_gets_task_anchor():
+    # Lone short follow-up (correction/nudge) must carry the task anchor —
+    # regression test for the "agent loses progression" early-stop.
+    messages = [
+        {"role": "user", "content": "Wire the project gallery up to a custom domain, it is pages.dev-only right now."},
+        {"role": "assistant", "content": "I will check the deployment setup."},
+        {"role": "user", "content": "so are you still on it?"},
+    ]
+    result = _format_incremental_prompt(messages)
+    assert "so are you still on it?" in result, "Latest message missing"
+    assert "Wire the project gallery" in result, "Thin tail lost the original task"
+    assert "check the deployment" in result, "Thin tail lost assistant progress"
+    assert "Original request:" in result
+    print("PASS: thin tail carries task anchor")
+
+
+def test_incremental_long_tail_needs_no_anchor():
+    # A substantive new request stands on its own — no anchor duplication.
+    long_req = "Please run the full multi-step deployment check: " + "detail " * 200
+    messages = [
+        {"role": "user", "content": "Set up the project."},
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": long_req},
+    ]
+    result = _format_incremental_prompt(messages)
+    assert long_req[:100] in result, "Long tail request missing"
+    assert "Original request:" not in result, "Long tail should not duplicate anchor"
+    print("PASS: long tail stays lean")
+
+
 test_incremental_includes_system_context()
 test_incremental_without_tools()
 test_incremental_empty_messages()
 test_incremental_tool_roundtrip_tail()
+test_incremental_new_user_turn_after_roundtrip()
+test_incremental_thin_tail_gets_task_anchor()
+test_incremental_long_tail_needs_no_anchor()
 test_full_prompt_unchanged_shape()
 test_token_estimation()
 test_parse_acp_usage_real_shape()
