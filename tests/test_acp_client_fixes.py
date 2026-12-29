@@ -19,8 +19,33 @@ from opencode_acp_client import (
     _format_messages_as_prompt,
     _estimate_tokens,
     _parse_acp_usage,
+    _resolve_catalog_model,
+    _unresolved_model_error,
+    _augment_prompt_error,
     OpenCodeACPClient,
 )
+
+# A slice of a real OpenCode 2.x session catalog (session/new configOptions,
+# opencode 2.6.4).  V2 advertises full provider/model ids and validates
+# session/set_config_option against them.
+V2_CATALOG = [
+    "openai/chatgpt-image-latest",
+    "openai/gpt-4.1",
+    "openai/gpt-4o-mini",
+    "openrouter/inclusionai/ling-3.1-flash",
+    "openrouter/aion-labs/aion-2.0",
+    "opencode/deepseek-v4.1-flash-free",
+    "opencode/mimo-v2.6-flash-free",
+    "opencode-go/deepseek-v4.1-flash",
+    "opencode-go/beam-contributor",
+    "openrouter/deepseek/deepseek-v4.1-flash",
+]
+# A V1-era catalog (opencode 1.18.x advertised bare model names).
+V1_CATALOG = [
+    "deepseek-v4.1-flash",
+    "mimo-v2.5-free",
+    "ling-3.1-flash",
+]
 
 
 def test_incremental_includes_system_context():
@@ -170,6 +195,141 @@ def test_incremental_long_tail_needs_no_anchor():
     print("PASS: long tail stays lean")
 
 
+# ── Model-id resolution: OpenCode V1 ↔ V2 catalogs ─────────────────────────
+
+
+def test_resolve_exact_match():
+    resolved, suggestions = _resolve_catalog_model("openai/gpt-4o-mini", V2_CATALOG)
+    assert resolved == "openai/gpt-4o-mini", f"expected exact match, got {resolved}"
+    assert suggestions == []
+    print("PASS: resolve exact catalog match (V2 full provider/model id)")
+
+
+def test_resolve_case_insensitive_match():
+    resolved, _ = _resolve_catalog_model("OpenAI/GPT-4O-Mini", V2_CATALOG)
+    assert resolved == "openai/gpt-4o-mini", f"expected catalog casing, got {resolved}"
+    print("PASS: resolve case-insensitive match returns catalog spelling")
+
+
+def test_resolve_bare_name_on_v2_catalog():
+    # V1-style bare request against a V2 catalog → unique model-part match
+    resolved, suggestions = _resolve_catalog_model("gpt-4o-mini", V2_CATALOG)
+    assert resolved == "openai/gpt-4o-mini", f"expected full id, got {resolved}"
+    assert suggestions == ["openai/gpt-4o-mini"]
+    print("PASS: bare V1-style name resolves to full V2 provider/model id")
+
+
+def test_resolve_prefixed_request_on_v1_catalog():
+    # V2-style "opencode/<name>" request against a V1 bare-name catalog
+    resolved, _ = _resolve_catalog_model("opencode/deepseek-v4.1-flash", V1_CATALOG)
+    assert resolved == "deepseek-v4.1-flash", f"expected V1 bare name, got {resolved}"
+    print("PASS: prefixed request resolves to V1 bare-name catalog entry")
+
+
+def test_resolve_bare_name_prefers_opencode_hosted_tier():
+    catalog = list(V2_CATALOG)
+    resolved, suggestions = _resolve_catalog_model("deepseek-v4.1-flash", catalog)
+    assert resolved == "opencode-go/deepseek-v4.1-flash", f"expected hosted tier, got {resolved}"
+    assert len(suggestions) == 2
+    print("PASS: ambiguous bare name prefers the opencode-go/ hosted tier")
+
+
+def test_resolve_bare_name_prefers_opencode_tier():
+    catalog = V2_CATALOG + ["openrouter/deepseek/deepseek-v4.1-flash-free"]
+    resolved, _ = _resolve_catalog_model("deepseek-v4.1-flash-free", catalog)
+    assert resolved == "opencode/deepseek-v4.1-flash-free", f"expected hosted tier, got {resolved}"
+    print("PASS: ambiguous free bare name prefers the opencode/ hosted tier")
+
+
+def test_resolve_ambiguous_without_hosted_tier_is_unresolved():
+    catalog = ["openai/foo-bar", "openrouter/x/foo-bar"]
+    resolved, suggestions = _resolve_catalog_model("foo-bar", catalog)
+    assert resolved is None, "ambiguous bare name must not resolve silently"
+    assert sorted(suggestions) == ["openai/foo-bar", "openrouter/x/foo-bar"]
+    print("PASS: ambiguous bare name lists both candidates instead of guessing")
+
+
+def test_resolve_retired_model_id_is_unresolved():
+    # opencode/mimo-v2.5-free was renamed upstream — must error, not fall back
+    resolved, _ = _resolve_catalog_model("opencode/mimo-v2.5-free", V2_CATALOG)
+    assert resolved is None, "retired id must not resolve"
+    # Retired opencode/deepseek-v4-flash must not match the 4.1 id either
+    resolved2, _ = _resolve_catalog_model("opencode/deepseek-v4-flash", V2_CATALOG)
+    assert resolved2 is None, "retired deepseek id must not resolve"
+    print("PASS: retired model ids resolve to None (loud failure upstream)")
+
+
+def test_resolve_empty_catalog_passes_request_through():
+    # Server did not advertise configOptions — nothing to verify against
+    resolved, _ = _resolve_catalog_model("anything/at-all", [])
+    assert resolved == "anything/at-all"
+    print("PASS: empty catalog passes the request through verbatim")
+
+
+def test_resolve_empty_request_is_none():
+    assert _resolve_catalog_model(None, V2_CATALOG) == (None, [])
+    assert _resolve_catalog_model("", V2_CATALOG) == (None, [])
+    print("PASS: empty request resolves to None")
+
+
+# ── Error shaping for V2 model failures ───────────────────────────────────
+
+
+def test_unresolved_model_error_names_request_and_fix():
+    err = _unresolved_model_error("opencode/mimo-v2.5-free", [])
+    text = str(err)
+    assert "opencode/mimo-v2.5-free" in text
+    assert "hermes model" in text
+    assert "provider/model" in text
+    print("PASS: unresolved-model error names the request and the fix")
+
+
+def test_unresolved_model_error_lists_suggestions():
+    err = _unresolved_model_error(
+        "foo-bar", ["openai/foo-bar", "openrouter/x/foo-bar"]
+    )
+    assert "openai/foo-bar" in str(err)
+    assert "openrouter/x/foo-bar" in str(err)
+    print("PASS: unresolved-model error lists closest catalog matches")
+
+
+def test_augment_prompt_error_rewrites_model_unavailable():
+    raw = RuntimeError(
+        "OpenCode ACP session/prompt failed: "
+        "Internal error: Model unavailable: openai/gpt-4o-mini"
+    )
+    out = _augment_prompt_error(raw, "openai/gpt-4o-mini")
+    assert out is not raw, "Model unavailable errors must be rewritten"
+    text = str(out)
+    assert "openai/gpt-4o-mini" in text
+    assert "opencode auth login" in text
+    assert "Internal error: Model unavailable" in text  # original kept
+    print("PASS: 'Model unavailable' prompt error gains credential guidance")
+
+
+def test_augment_prompt_error_rewrites_opencode_go_active():
+    raw = RuntimeError(
+        "OpenCode ACP session/prompt failed: Internal error: OpenCode Go is "
+        "active. Switch to an OpenCode Go model to keep going."
+    )
+    out = _augment_prompt_error(raw, "opencode/mimo-v2.6-flash-free")
+    assert out is not raw, "OpenCode Go errors must be rewritten"
+    text = str(out)
+    assert "opencode/mimo-v2.6-flash-free" in text
+    assert "opencode-go/" in text
+    assert "OpenCode Go is active" in text  # original kept
+    print("PASS: 'OpenCode Go is active' prompt error gains provider guidance")
+
+
+def test_augment_prompt_error_passes_other_errors_through():
+    raw = TimeoutError(
+        "Timed out waiting for OpenCode ACP response to session/prompt."
+    )
+    out = _augment_prompt_error(raw, "openai/gpt-4o-mini")
+    assert out is raw, "non-model errors must pass through untouched"
+    print("PASS: non-model prompt errors pass through unchanged")
+
+
 test_incremental_includes_system_context()
 test_incremental_without_tools()
 test_incremental_empty_messages()
@@ -181,4 +341,19 @@ test_full_prompt_unchanged_shape()
 test_token_estimation()
 test_parse_acp_usage_real_shape()
 test_parse_acp_usage_missing_or_zero()
+test_resolve_exact_match()
+test_resolve_case_insensitive_match()
+test_resolve_bare_name_on_v2_catalog()
+test_resolve_prefixed_request_on_v1_catalog()
+test_resolve_bare_name_prefers_opencode_hosted_tier()
+test_resolve_bare_name_prefers_opencode_tier()
+test_resolve_ambiguous_without_hosted_tier_is_unresolved()
+test_resolve_retired_model_id_is_unresolved()
+test_resolve_empty_catalog_passes_request_through()
+test_resolve_empty_request_is_none()
+test_unresolved_model_error_names_request_and_fix()
+test_unresolved_model_error_lists_suggestions()
+test_augment_prompt_error_rewrites_model_unavailable()
+test_augment_prompt_error_rewrites_opencode_go_active()
+test_augment_prompt_error_passes_other_errors_through()
 print("\nAll tests passed!")

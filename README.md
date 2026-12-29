@@ -14,7 +14,8 @@ Use [OpenCode](https://opencode.ai) as a coding agent backend for [Hermes Agent]
 Connects Hermes to OpenCode via JSON-RPC over stdio. OpenCode handles model selection, tool use, and plugin fallbacks — Hermes drives the ACP wire.
 
 > **✅ Stable / daily driver** — In active daily use on Hermes Agent (macOS,
-> Hermes 0.21.x, opencode 1.18.x). If something breaks, please open an issue.
+> Hermes 0.23.5, opencode 2.6.4; also works on Hermes 0.21.x + opencode
+> 1.18.x). If something breaks, please open an issue.
 > Contributions welcome.
 
 > **👀 Upstream watch** — Hermes Agent core is planning its own generalized
@@ -24,6 +25,20 @@ Connects Hermes to OpenCode via JSON-RPC over stdio. OpenCode handles model sele
 > [UPSTREAM.md](./UPSTREAM.md) for the migration checklist.
 
 ## News
+
+**2026-12-30 — v1.3.0 adds OpenCode 2.x (V2) model-id safety.** Verified live
+on opencode 2.6.4 + Hermes 0.23.5. The ACP wire protocol is unchanged between
+OpenCode generations, but V2 advertises full `provider/model` model ids (V1
+advertised bare names) and validates `session/set_config_option` against that
+catalog — so V1-style or retired model entries used to fall back to the
+session default **silently**. The client now resolves every model request
+against the session's advertised catalog (both id generations, preferring the
+OpenCode-hosted `opencode/…` or `opencode-go/…` tier on ambiguity), sends only
+catalog-exact ids, raises a clear error for retired/unresolvable ids instead
+of silently running a different model, rewrites V2's bare `Model unavailable`
+and `OpenCode Go is active` internal errors into actionable guidance, and
+serializes prompts per session (V2 allows one active prompt per session).
+Old V1-style config entries keep working through the resolver.
 
 **2026-09-22 — OpenCode's free tier now only works from inside OpenCode.**
 Direct HTTP calls to the Zen free tier are rejected server-side (verified
@@ -160,7 +175,7 @@ hermes model
 ```yaml
 model:
   provider: opencode-acp
-  model: opencode/deepseek-v4-flash
+  model: opencode/deepseek-v4.1-flash-free
   base_url: acp://opencode
   api_mode: chat_completions
 ```
@@ -179,24 +194,39 @@ export OPENCODE_ACP_BASE_URL="acp://opencode"
 ```yaml
 fallback_providers:
   - provider: opencode-acp
-    model: opencode/mimo-v2.5-free
+    model: opencode/deepseek-v4.1-flash-free
     base_url: acp://opencode
   - provider: opencode-acp
-    model: opencode/kimi-k2.6
+    model: opencode/mimo-v2.6-flash-free
+    base_url: acp://opencode
+  - provider: opencode-acp
+    model: opencode-go/deepseek-v4.1-flash
     base_url: acp://opencode
 ```
+
+> **Model ids must exist in the session's catalog.** OpenCode 2.x (V2)
+> advertises full `provider/model` ids and validates
+> `session/set_config_option` against them — ids retired upstream
+> (`opencode/mimo-v2.5-free` is now `opencode/mimo-v2.6-flash-free`, and
+> `opencode/deepseek-v4-flash` is now `opencode/deepseek-v4.1-flash-free`)
+> fail loudly with the closest matches instead of silently running the
+> session default. V1-style bare names (`deepseek-v4.1-flash`) still work:
+> the client resolves them against the live catalog before sending.
 
 > **Model switching keeps the session (1:1 continuation).**  The client cache
 > is keyed by `(command, args, cwd)` — NOT by model.  When Hermes falls back
 > to a different model (or you `/model`-switch), the *same* OpenCode process
 > and session stay alive and the new model is applied in place via
-> `session/set_config_option` (verified live on opencode 1.18.20: the session
-> recalls earlier context after the switch).  No fresh process, no history loss.
+> `session/set_config_option` (verified live on opencode 1.18.20 and 2.6.4:
+> the session recalls earlier context after the switch).  No fresh process,
+> no history loss.
 
 > **Model picking is ACP-native.**  `/model` and `hermes model` probe the
 > `opencode acp` server itself for its advertised model catalog (the same list
 > it validates `session/set_config_option` against) instead of a static list.
-> `opencode models` CLI remains the fallback.
+> `opencode models` CLI remains the fallback. Note the catalog lists every
+> known model — including ones whose provider you are not signed into; those
+> fail at prompt time with a clear `Model unavailable` error.
 
 ## Architecture
 
@@ -249,8 +279,25 @@ hermes chat -q "say ok" -Q --max-turns 1
 - Try a different model in OpenCode's config
 
 **Model list not showing**
-- Run `opencode models` directly to verify OpenCode CLI works
-- If empty, check OpenCode auth with `opencode providers`
+- The provider probes a real `opencode acp` session for its catalog — `hermes model` shows the live list. If it is empty, check OpenCode auth with `opencode providers`.
+- `opencode models` is only the CLI fallback and can return `UnexpectedStatus: 500` on some OpenCode 2.x builds; the ACP probe still works.
+
+**"requested model '…' is not in this session's model catalog"**
+- OpenCode 2.x validates model ids against the catalog it advertises for the
+  session (full `provider/model` ids). The old id may be retired upstream —
+  `opencode/mimo-v2.5-free`, for example, is now `opencode/mimo-v2.6-flash-free`.
+- Pick a live id: `hermes model` (probes the real catalog) or the exact id
+  from a fresh session.
+
+**"the session is on model '…' but OpenCode Go is the active provider"**
+- OpenCode's Go provider is selected as the active provider and only serves
+  `opencode-go/…` models. Pick an `opencode-go/…` model (or switch OpenCode's
+  active provider), then retry.
+
+**"model '…' is listed in the session's catalog but the server refused to run it"**
+- V2 advertises models whose provider you are not signed into; they only fail
+  at prompt time. Run `opencode auth login`, or pick a model from a provider
+  you are signed into (e.g. the `opencode/…` tier).
 
 ## License
 

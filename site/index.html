@@ -142,6 +142,11 @@ footer .wrap{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
 
 <section id="news">
   <div class="wrap">
+    <div class="kicker">news · 2026-12-30</div>
+    <h2>v1.3.0 adds OpenCode 2.x model-id safety</h2>
+    <p class="sec-sub">Verified live on opencode 2.6.4 + Hermes 0.23.5. OpenCode 2.x advertises full <span class="mono">provider/model</span> ids and validates <span class="mono">session/set_config_option</span> against its catalog. The client now resolves every model request against the live catalog (V1 bare names still work), sends only catalog-exact ids, and fails loudly with closest matches instead of silently running the session default. V2's <span class="mono">Model unavailable</span> / <span class="mono">OpenCode Go is active</span> errors are rewritten with the fix. Prompts are serialized per session (V2 allows one active prompt).</p>
+  </div>
+  <div class="wrap" style="margin-top:24px">
     <div class="kicker">news · 2026-09-22</div>
     <h2>OpenCode's free tier now only works from inside OpenCode</h2>
     <p class="sec-sub">Direct HTTP calls to the Zen free tier are rejected server-side — verified live: <span class="mono">FreeTierError: OpenCode's free tier can only be used from within OpenCode</span>. That kills Hermes's built-in <span class="mono">opencode-free</span> path and any direct-HTTP free-model plugin. This project keeps working because it runs <em>inside</em> OpenCode: Hermes drives a real <span class="mono">opencode acp</span> subprocess, so free models keep flowing. Same week: <b>v1.2.0</b> drops the Hermes-core patch entirely — user-dir plugin install, survives <span class="mono">hermes update</span>.</p>
@@ -188,7 +193,7 @@ hermes plugins validate ~/.hermes/plugins/model-providers/opencode-acp
 
 <span class="c-cm"># 4. Pick a model — shows the live OpenCode catalog</span>
 hermes model
-<span class="c-cm"># OpenCode → OpenCode ACP → pick (e.g. opencode/deepseek-v4-flash)</span>
+<span class="c-cm"># OpenCode → OpenCode ACP → pick (e.g. opencode/deepseek-v4.1-flash-free)</span>
 
 <span class="c-cm"># 5. Restart and use</span>
 hermes gateway restart
@@ -206,17 +211,17 @@ hermes chat</pre>
       <div class="bar"><span class="dots"><span style="background:#ff5f57"></span><span style="background:#febc2e"></span><span style="background:#28c840"></span></span><span>config.yaml</span></div>
 <pre><span class="c-kw">model</span>:
   <span class="c-s">provider</span>: opencode-acp
-  <span class="c-s">model</span>: opencode/deepseek-v4-flash
+  <span class="c-s">model</span>: opencode/deepseek-v4.1-flash-free
   <span class="c-s">base_url</span>: acp://opencode
   <span class="c-s">api_mode</span>: chat_completions
 
 <span class="c-cm"># fallback chain — free models first, paid when exhausted</span>
 <span class="c-kw">fallback_providers</span>:
   - <span class="c-s">provider</span>: opencode-acp
-    <span class="c-s">model</span>: opencode/mimo-v2.5-free
+    <span class="c-s">model</span>: opencode/mimo-v2.6-flash-free
     <span class="c-s">base_url</span>: acp://opencode
   - <span class="c-s">provider</span>: opencode-acp
-    <span class="c-s">model</span>: opencode/kimi-k2.6
+    <span class="c-s">model</span>: opencode-go/deepseek-v4.1-flash
     <span class="c-s">base_url</span>: acp://opencode</pre>
     </div>
   </div>
